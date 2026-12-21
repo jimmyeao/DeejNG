@@ -1,0 +1,43 @@
+<Project>
+  <!-- Run in an empty staging directory with only publish/ and this reviewed recipe.
+       Sign the generated launcher and app before running Package. -->
+  <PropertyGroup>
+    <Feed>https://thfhaappstore.blob.core.windows.net/deejng/</Feed>
+    <Folder>Application Files\DeejNG_$(ReleaseVersion.Replace('.', '_'))</Folder>
+    <Manifest>$(Folder)\DeejNG.dll.manifest</Manifest>
+  </PropertyGroup>
+
+  <Target Name="Launcher">
+    <ItemGroup>
+      <App Include="publish\DeejNG.exe" TargetPath="DeejNG.exe" />
+    </ItemGroup>
+    <GenerateLauncher AssemblyName="DeejNG.exe" EntryPoint="@(App)"
+                      OutputPath="publish\" VisualStudioVersion="$(VisualStudioVersion)" />
+  </Target>
+
+  <Target Name="Package">
+    <ItemGroup>
+      <Payload Include="$(MSBuildProjectDirectory)\publish\*" Exclude="$(MSBuildProjectDirectory)\publish\Launcher.exe" />
+      <Entry Include="publish\Launcher.exe" TargetPath="Launcher.exe" />
+      <Application Include="site\$(Manifest)" TargetPath="$(Manifest)" />
+      <Runtime Include="Microsoft.NetCore.DesktopRuntime.10.0.x64" Install="true" />
+    </ItemGroup>
+    <MakeDir Directories="site\$(Folder)" />
+    <Copy SourceFiles="publish\Square150x150Logo.scale-200.ico" DestinationFolder="." />
+    <GenerateApplicationManifest ManifestType="ClickOnce" AssemblyName="DeejNG.exe"
+        AssemblyVersion="$(ReleaseVersion)" Platform="AnyCPU" TargetFrameworkVersion="v4.5"
+        LauncherBasedDeployment="true" EntryPoint="@(Entry)" Files="@(Payload)"
+        OSVersion="5.1.2600.0" IconFile="Square150x150Logo.scale-200.ico" OutputManifest="@(Application)" />
+    <Copy SourceFiles="@(Payload);@(Entry)"
+          DestinationFiles="@(Payload->'site\$(Folder)\%(Filename)%(Extension).deploy');@(Entry->'site\$(Folder)\%(Filename)%(Extension).deploy')" />
+    <GenerateDeploymentManifest AssemblyName="DeejNG.application" AssemblyVersion="$(ReleaseVersion)"
+        Platform="AnyCPU" Product="DeejNG" Publisher="DeejNG" TargetFrameworkVersion="v4.5"
+        TargetFrameworkMoniker=".NETFramework,Version=v4.5" LauncherBasedDeployment="true"
+        Install="true" MapFileExtensions="true" UpdateEnabled="true" UpdateMode="Foreground"
+        DeploymentUrl="$(Feed)DeejNG.application" EntryPoint="@(Application)"
+        OutputManifest="site\DeejNG.application" />
+    <GenerateBootstrapper ApplicationFile="DeejNG.application" ApplicationName="DeejNG"
+        ApplicationUrl="$(Feed)" BootstrapperItems="@(Runtime)" ComponentsLocation="HomeSite"
+        Culture="en" FallbackCulture="en" OutputPath="site\" VisualStudioVersion="$(VisualStudioVersion)" />
+  </Target>
+</Project>
