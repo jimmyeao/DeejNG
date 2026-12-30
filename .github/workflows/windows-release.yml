@@ -1,0 +1,89 @@
+name: Queue Windows release
+
+on:
+  push:
+    tags: ['v*.*.*.*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deejng-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: >-
+      github.event_name == 'push' && github.ref_type == 'tag' &&
+      github.event.created && !github.event.deleted &&
+      github.repository == 'jimmyeao/DeejNG' && github.repository_id == '960119156' &&
+      github.actor == 'jimmyeao' && github.triggering_actor == 'jimmyeao' &&
+      github.event.sender.id == 5197831
+    runs-on: windows-latest
+    outputs:
+      artifact_id: ${{ steps.inputs.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 10.0.x
+      - name: Publish unsigned Windows application
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_NAME -cnotmatch '\Av(?:0|[1-9][0-9]{0,4})(?:\.(?:0|[1-9][0-9]{0,4})){3}\z') {
+            throw 'Expected a four-part ClickOnce tag such as v1.2.3.4'
+          }
+          $version = $env:GITHUB_REF_NAME.Substring(1)
+          if ($version.Split('.') | Where-Object { [int]$_ -gt 65534 }) { throw 'Invalid version' }
+          dotnet publish DeejNG.csproj -c Release -r win-x64 --no-self-contained -o publish `
+            -p:Version=$version -p:AssemblyVersion=$version -p:FileVersion=$version -p:DebugType=None
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $apps = @(Get-ChildItem publish -Recurse -File -Filter *.exe)
+          if ($apps.Count -ne 1 -or $apps[0].FullName -cne "$PWD\publish\DeejNG.exe") {
+            throw 'Review the executable list before requesting signing'
+          }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: inputs
+        with:
+          name: certum-deejng-inputs
+          if-no-files-found: error
+          path: |
+            installer/ClickOnce.proj
+            publish/
+            !publish/**/*.pdb
+
+  draft:
+    needs: build
+    if: >-
+      github.event_name == 'push' && github.ref_type == 'tag' &&
+      github.repository == 'jimmyeao/DeejNG' && github.repository_id == '960119156' &&
+      github.actor == 'jimmyeao' && github.triggering_actor == 'jimmyeao' &&
+      needs.build.outputs.artifact_id != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Create one draft for the existing tag
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ needs.build.outputs.artifact_id }}
+        run: |
+          set -euo pipefail
+          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]
+          tag="$GITHUB_REF_NAME"
+          releases="repos/$GITHUB_REPOSITORY/releases"
+          gh api --paginate "$releases?per_page=100" --jq '.[].tag_name' > tags
+          if grep -Fxq -- "$tag" tags; then
+            echo "::error::A release or draft already exists for $tag"
+            exit 1
+          fi
+          gh api "$releases/generate-notes" -f tag_name="$tag" --jq .body > notes
+          if grep -Fq '<!-- certum-v2:' notes; then
+            echo "::error::Unexpected queue marker in release notes"
+            exit 1
+          fi
+          printf '\n<!-- certum-v2:%s:%s:%s -->\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$ARTIFACT_ID" >> notes
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --title "$tag" --notes-file notes
