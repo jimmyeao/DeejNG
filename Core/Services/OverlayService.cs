@@ -92,6 +92,7 @@ namespace DeejNG.Core.Services
         /// </summary>
         public void Reset()
         {
+            FloatingOverlay.LogRenderDiagnostic($"Reset after resume: discarding overlay window (existed={_overlay != null})");
             HideOverlay();
             CloseOverlay();
         }
