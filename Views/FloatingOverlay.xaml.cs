@@ -329,9 +329,9 @@ namespace DeejNG.Views
 
             // A hardware-rendered layered window can stay stuck on its last frame once the GPU
             // device has been reset (e.g. by hibernation). The overlay is small enough for software.
-            if (PresentationSource.FromVisual(this) is HwndSource { CompositionTarget: { } target })
+            if (PresentationSource.FromVisual(this) is HwndSource source && source.CompositionTarget != null)
             {
-                target.RenderMode = RenderMode.SoftwareOnly;
+                source.CompositionTarget.RenderMode = RenderMode.SoftwareOnly;
             }
 
             this.LocationChanged += Window_LocationChanged;

@@ -60,16 +60,6 @@ namespace DeejNG.Core.Services
             }
         }
 
-        /// <summary>
-        /// Discards the overlay window so the next update builds a new one with a fresh render surface.
-        /// Must be called on the UI thread.
-        /// </summary>
-        public void Reset()
-        {
-            HideOverlay();
-            CloseOverlay();
-        }
-
         public void ForceHide()
         {
             IsEnabled = false;
@@ -94,6 +84,16 @@ namespace DeejNG.Core.Services
             // Find the main window but don't depend on its state
             _parentWindow = Application.Current?.MainWindow as MainWindow;
 
+        }
+
+        /// <summary>
+        /// Discards the overlay window so the next update builds a new one with a fresh render surface.
+        /// Must be called on the UI thread.
+        /// </summary>
+        public void Reset()
+        {
+            HideOverlay();
+            CloseOverlay();
         }
 
         public void ShowOverlay(List<float> volumes, List<string> labels)
