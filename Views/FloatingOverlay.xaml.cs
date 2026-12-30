@@ -326,6 +326,14 @@ namespace DeejNG.Views
         protected override void OnSourceInitialized(EventArgs e)
         {
             base.OnSourceInitialized(e);
+
+            // A hardware-rendered layered window can stay stuck on its last frame once the GPU
+            // device has been reset (e.g. by hibernation). The overlay is small enough for software.
+            if (PresentationSource.FromVisual(this) is HwndSource { CompositionTarget: { } target })
+            {
+                target.RenderMode = RenderMode.SoftwareOnly;
+            }
+
             this.LocationChanged += Window_LocationChanged;
 
             Dispatcher.InvokeAsync(() =>

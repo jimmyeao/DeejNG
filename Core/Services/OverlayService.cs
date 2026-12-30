@@ -54,19 +54,20 @@ namespace DeejNG.Core.Services
         {
             if (!_disposed)
             {
-                lock (_overlayLock)
-                {
-                    if (_overlay != null)
-                    {
-                        _overlay.LocationChanged -= OnOverlayLocationChanged;
-                        _overlay.OverlayPositionChanged -= OnOverlayPositionChangedEvent;
-                        _overlay.Close();
-                        _overlay = null;
-                    }
-                }
+                CloseOverlay();
                 _disposed = true;
 
             }
+        }
+
+        /// <summary>
+        /// Discards the overlay window so the next update builds a new one with a fresh render surface.
+        /// Must be called on the UI thread.
+        /// </summary>
+        public void Reset()
+        {
+            HideOverlay();
+            CloseOverlay();
         }
 
         public void ForceHide()
@@ -207,6 +208,20 @@ namespace DeejNG.Core.Services
         #endregion Public Methods
 
         #region Private Methods
+
+        private void CloseOverlay()
+        {
+            lock (_overlayLock)
+            {
+                if (_overlay != null)
+                {
+                    _overlay.LocationChanged -= OnOverlayLocationChanged;
+                    _overlay.OverlayPositionChanged -= OnOverlayPositionChangedEvent;
+                    _overlay.Close();
+                    _overlay = null;
+                }
+            }
+        }
 
         private void EnsureOverlayExists()
         {

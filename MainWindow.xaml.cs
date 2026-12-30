@@ -2309,6 +2309,9 @@ namespace DeejNG
             {
                 try
                 {
+                    // The overlay's render surface may not survive hibernation
+                    _overlayService.Reset();
+
                     // Refresh audio device references
                     RefreshAudioDevices();
 

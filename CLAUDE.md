@@ -72,6 +72,7 @@ The application uses a **manager-based architecture** with manual dependency inj
 - Manages floating overlay window (FloatingOverlay) showing volume levels
 - Configurable timeout, opacity, text color, position
 - Position persistence via OverlayPositionPersistenceService
+- The overlay window renders in software and is discarded on system resume (`Reset()`); a hardware-rendered layered window can freeze after hibernation
 
 ### Directory Structure
 
