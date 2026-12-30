@@ -12,7 +12,6 @@ using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Input;
 using System.Windows.Interop;
-using System.Windows.Media;
 using System.Windows.Threading;
 
 namespace DeejNG.Views
@@ -113,22 +112,6 @@ namespace DeejNG.Views
         #endregion Public Properties
 
         #region Public Methods
-
-        internal static void LogRenderDiagnostic(string message)
-        {
-            try
-            {
-                var path = System.IO.Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                    "DeejNG", "overlay-render.log");
-                System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(path)!);
-                System.IO.File.AppendAllText(path, $"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff} {message}{Environment.NewLine}");
-            }
-            catch (Exception ex)
-            {
-                Debug.WriteLine($"[Overlay] Could not write render diagnostic: {ex.Message}");
-            }
-        }
 
         public new void Hide()
         {
@@ -343,15 +326,6 @@ namespace DeejNG.Views
         protected override void OnSourceInitialized(EventArgs e)
         {
             base.OnSourceInitialized(e);
-
-            // Experiment: rendering is left at the WPF default, so record what each new window got
-            if (PresentationSource.FromVisual(this) is HwndSource source && source.CompositionTarget != null)
-            {
-                LogRenderDiagnostic($"Overlay window created: windowMode={source.CompositionTarget.RenderMode}, " +
-                    $"processMode={RenderOptions.ProcessRenderMode}, tier={RenderCapability.Tier >> 16}, " +
-                    $"remoteSession={SystemParameters.IsRemoteSession}");
-            }
-
             this.LocationChanged += Window_LocationChanged;
 
             Dispatcher.InvokeAsync(() =>
