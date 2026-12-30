@@ -4,10 +4,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-DeejNG is a modern audio mixer and controller for Windows built with WPF (.NET 9), NAudio, and SkiaSharp. It provides real-time control over system and application volumes using physical sliders connected via serial (e.g., Arduino), featuring VU meters, mute controls, and persistent configuration with profile support.
+DeejNG is a modern audio mixer and controller for Windows built with WPF (.NET 10), NAudio, and SkiaSharp. It provides real-time control over system and application volumes using physical sliders connected via serial (e.g., Arduino), featuring VU meters, mute controls, and persistent configuration with profile support.
 
 **Key Technologies:**
-- .NET 9 / WPF (Windows-only)
+- .NET 10 / WPF (Windows-only)
 - NAudio for audio session management
 - SkiaSharp for VU meter rendering
 - Serial port communication (System.IO.Ports)
@@ -34,7 +34,7 @@ dotnet run --project DeejNG.csproj
 dotnet clean
 ```
 
-Note: This is a Windows-only WPF application targeting .NET 9. Requires Windows with audio devices and optionally Arduino hardware for physical slider control.
+Note: This is a Windows-only WPF application targeting .NET 10. Requires Windows with audio devices and optionally Arduino hardware for physical slider control.
 
 ## Architecture Overview
 
