@@ -835,16 +835,21 @@ namespace DeejNG
             }
         }
 
+        // Slider moves: an app muted on its own in Windows keeps its own mute state
         private void ApplyVolumeToTargets(ChannelControl ctrl, List<AudioTarget> targets, float level) =>
-            ApplyVolumeToTargets(ctrl, targets, level, ctrl.IsMuted);
+            ApplyVolumeToTargets(targets, level, ctrl.MuteForSliderMove);
 
         /// <param name="isMuted">Mute state to apply; null keeps each target's current mute state.</param>
-        private void ApplyVolumeToTargets(ChannelControl ctrl, List<AudioTarget> targets, float level, bool? isMuted)
+        private void ApplyVolumeToTargets(ChannelControl ctrl, List<AudioTarget> targets, float level, bool? isMuted) =>
+            ApplyVolumeToTargets(targets, level, _ => isMuted);
+
+        private void ApplyVolumeToTargets(List<AudioTarget> targets, float level, Func<AudioTarget, bool?> muteFor)
         {
             if (!_allowVolumeApplication) return;
 
             foreach (var target in targets)
             {
+                bool? isMuted = muteFor(target);
                 try
                 {
                     if (target.IsInputDevice)
@@ -908,7 +913,6 @@ namespace DeejNG
             var lkm = _settingsManager.AppSettings.LastKnownMutes ??= new Dictionary<string, bool>();
 
             int volInt = (int)Math.Round(Math.Clamp(level, 0f, 1f) * 100f);
-            bool muted = ctrl.IsMuted;
 
             foreach (var target in ctrl.AudioTargets)
             {
@@ -918,7 +922,7 @@ namespace DeejNG
                 if (name == "system" || name == "unmapped" || name == "current") continue;
 
                 lkv[name] = volInt;
-                lkm[name] = muted;
+                lkm[name] = ctrl.IsTargetMuted(target);
             }
         }
 
@@ -940,13 +944,7 @@ namespace DeejNG
         {
             Dispatcher.Invoke(() =>
             {
-                var systemControl = _channelControls.FirstOrDefault(c =>
-                    string.Equals(c.TargetExecutable, "system", StringComparison.OrdinalIgnoreCase));
-
-                if (systemControl != null)
-                {
-                    systemControl.SetMuted(data.Muted, applyToAudio: false);
-                }
+                FindControlForTarget("system")?.ApplyExternalMute("system", data.Muted);
             });
         }
 
@@ -1451,7 +1449,8 @@ namespace DeejNG
                 control.VolumeOrMuteChanged += (targets, vol, mute) =>
                 {
                     if (!_allowVolumeApplication) return;
-                    ApplyVolumeToTargets(control, targets, vol);
+                    // An explicit mute or unmute covers every target on the slider
+                    ApplyVolumeToTargets(control, targets, vol, mute);
                     PersistLastKnownVolume(control, vol);
 
                     // Update button indicators when mute state changes via UI
@@ -2663,10 +2662,53 @@ namespace DeejNG
             try
             {
                 UpdateSessionCache();
+                RefreshAppMuteStates();
             }
             catch (Exception ex)
             {
 
+            }
+        }
+
+        // Session handlers are only registered at startup, resume and layout changes, so an app
+        // started (or added to a slider) later sends no mute reports. Read those states instead.
+        private void RefreshAppMuteStates()
+        {
+            if (!_allowVolumeApplication || _audioDevice == null) return;
+
+            var mutedByApp = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+            var sessions = _audioDevice.AudioSessionManager.Sessions;
+            for (int i = 0; i < sessions.Count; i++)
+            {
+                try
+                {
+                    var session = sessions[i];
+                    if (session == null || session.State == AudioSessionState.AudioSessionStateExpired) continue;
+
+                    string name = AudioUtilities.GetProcessNameSafely((int)session.GetProcessID);
+                    if (string.IsNullOrEmpty(name)) continue;
+
+                    // An app with several sessions counts as muted when all of them are
+                    name = System.IO.Path.GetFileNameWithoutExtension(name);
+                    bool muted = session.SimpleAudioVolume.Mute;
+                    mutedByApp[name] = mutedByApp.TryGetValue(name, out var others) ? others && muted : muted;
+                }
+                catch (Exception)
+                {
+                    // The session ended while being read
+                }
+            }
+
+            foreach (var ctrl in _channelControls)
+            {
+                foreach (var target in ctrl.AudioTargets)
+                {
+                    if (ChannelMuteState.IsNamedApp(target) &&
+                        mutedByApp.TryGetValue(System.IO.Path.GetFileNameWithoutExtension(target.Name.Trim()), out var muted))
+                    {
+                        ctrl.ApplyExternalMute(target, muted);
+                    }
+                }
             }
         }
 
@@ -2986,6 +3028,8 @@ namespace DeejNG
             {
                 var ctrl = _channelControls[i];
                 var (windowsVol, windowsMuted) = ReadWindowsVolumeForChannel(ctrl, sessions);
+                // The read covers one target only; a shared slider tracks its targets separately
+                if (ctrl.AudioTargets.Count > 1) windowsMuted = ctrl.IsMuted;
 
                 // Sync the slider to match the actual Windows volume
                 ctrl.SmoothAndSetVolume(windowsVol, suppressEvent: true, disableSmoothing: true);
@@ -3561,6 +3605,8 @@ namespace DeejNG
 
                 var ctrl = _channelControls[i];
                 var (vol, muted) = ReadWindowsVolumeForChannel(ctrl, sessions);
+                // The read covers one target only; a shared slider tracks its targets separately
+                if (ctrl.AudioTargets.Count > 1) muted = ctrl.IsMuted;
                 mutes[i] = muted;
 
                 // Sync slider UI to reflect external Windows volume changes
@@ -3949,7 +3995,7 @@ namespace DeejNG
                             if (device != null)
                             {
                                 bool isMuted = device.AudioEndpointVolume.Mute;
-                                ctrl.SetMuted(isMuted, applyToAudio: false);
+                                ctrl.ApplyExternalMute(target, isMuted);
                             }
                             continue;
                         }
@@ -3960,14 +4006,14 @@ namespace DeejNG
                         if (targetName == "system")
                         {
                             bool isMuted = audioDevice.AudioEndpointVolume.Mute;
-                            ctrl.SetMuted(isMuted, applyToAudio: false);
+                            ctrl.ApplyExternalMute(target, isMuted);
                         }
                         else if (targetName == "unmapped")
                         {
                             var mappedApps = GetAllMappedApplications();
                             mappedApps.Remove("unmapped");
                             var excludedApps = _settingsManager.AppSettings?.ExcludedFromUnmapped;
-                            _audioService.ApplyMuteStateToUnmappedApplications(ctrl.IsMuted, mappedApps, excludedApps);
+                            _audioService.ApplyMuteStateToUnmappedApplications(ctrl.IsTargetMuted(target), mappedApps, excludedApps);
                             // In SyncMuteStates we only care about mute; don't touch meters here.
                             // Leave meter updates to UpdateMeters().
                         }
@@ -3978,7 +4024,7 @@ namespace DeejNG
                                 try
                                 {
                                     bool isMuted = matchedSession.SimpleAudioVolume.Mute;
-                                    ctrl.SetMuted(isMuted, applyToAudio: false);
+                                    ctrl.ApplyExternalMute(target, isMuted);
                                 }
                                 catch (ArgumentException) { }
                             }
@@ -4582,7 +4628,7 @@ namespace DeejNG
                 System.Windows.Application.Current?.Dispatcher.InvokeAsync(() =>
                 {
                     var control = _mainWindow.FindControlForTarget(_targetName);
-                    control?.ApplyExternalMute(mute);
+                    control?.ApplyExternalMute(_targetName, mute);
                 }, DispatcherPriority.Send);
             }
 
@@ -4603,7 +4649,7 @@ namespace DeejNG
                 System.Windows.Application.Current?.Dispatcher.InvokeAsync(() =>
                 {
                     var control = _mainWindow.FindControlForTarget(_targetName);
-                    control?.ApplyExternalMute(mute);
+                    control?.ApplyExternalMute(_targetName, mute);
                 }, DispatcherPriority.Send);
             }
 

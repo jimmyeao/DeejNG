@@ -68,6 +68,7 @@ namespace DeejNG.Dialogs
 
         private readonly object _meterLock = new object();
         private readonly Brush _muteOffBrush = Brushes.Gray;
+        private readonly Brush _mutePartialBrush = new SolidColorBrush(Color.FromRgb(245, 158, 11));
         private readonly Brush _muteOnBrush = new SolidColorBrush(Color.FromRgb(255, 12, 12));
         private readonly SKPaint _peakPaint = new()
         {
@@ -83,7 +84,7 @@ namespace DeejNG.Dialogs
         private int _cachedHeight = 0;
         private int _cachedWidth = 0;
         // was 1000ms
-        private bool _isMuted = false;
+        private readonly ChannelMuteState _muteState = new();
         private readonly ExternalMuteGuard _externalMuteGuard = new();
 
         private int _lastCanvasHeight = 0;
@@ -181,7 +182,13 @@ namespace DeejNG.Dialogs
 
         public float CurrentVolume => (float)VolumeSlider.Value;
 
-        public bool IsMuted => _isMuted;
+        /// <summary>True when every target on this slider is muted.</summary>
+        public bool IsMuted => _muteState.IsMuted(_audioTargets);
+
+        public bool IsTargetMuted(AudioTarget target) => _muteState.IsTargetMuted(target);
+
+        /// <summary>Mute state a slider move should write to a target; null leaves it unchanged.</summary>
+        public bool? MuteForSliderMove(AudioTarget target) => _muteState.ForSliderMove(target, _audioTargets);
 
         /// <summary>Current VU meter level (0.0–1.0) for sending to external devices.</summary>
         public float MeterLevel => _meterLevel;
@@ -252,30 +259,39 @@ namespace DeejNG.Dialogs
         /// If false, only updates the UI (used when syncing from external audio notifications to prevent feedback loops).</param>
         public void SetMuted(bool muted, bool applyToAudio = false)
         {
-            _suppressEvents = true;        // Prevent MuteButton.Checked/Unchecked events during update
-            _isMuted = muted;              // Update internal state
-            MuteButton.IsChecked = muted;  // Reflect change in the UI control
-            UpdateMuteButtonVisual();      // Update any related visual styling (e.g., icon color)
-            _suppressEvents = false;       // Re-enable events
-            
+            _muteState.SetAll(muted);
+            RefreshMuteButton();
+
             // If requested, apply the mute state to audio devices
             // This is used for hardware button presses and inline mute, but NOT for 
             // external audio session notifications (which would create a feedback loop)
             if (applyToAudio)
             {
                 _externalMuteGuard.RecordLocalChange(DateTime.UtcNow);
-                VolumeOrMuteChanged?.Invoke(_audioTargets, CurrentVolume, _isMuted);
+                VolumeOrMuteChanged?.Invoke(_audioTargets, CurrentVolume, IsMuted);
             }
         }
 
         /// <summary>
-        /// Applies a mute state reported by a Windows audio session notification, unless it
-        /// contradicts a local mute change made moments ago (a late report of the old state).
+        /// Applies a mute state read from Windows for one target, leaving the slider's other
+        /// targets alone. Ignored if it contradicts a local mute change made moments ago
+        /// (a late report of the old state).
         /// </summary>
-        public void ApplyExternalMute(bool muted)
+        public void ApplyExternalMute(AudioTarget target, bool muted)
         {
-            if (!_externalMuteGuard.ShouldAccept(muted, _isMuted, DateTime.UtcNow)) return;
-            SetMuted(muted, applyToAudio: false);
+            bool current = _muteState.IsTargetMuted(target);
+            if (!_externalMuteGuard.ShouldAccept(muted, current, DateTime.UtcNow)) return;
+
+            _muteState.SetTarget(target, muted);
+            if (muted != current) RefreshMuteButton();
+        }
+
+        /// <summary>Applies a mute state reported for an app, or "system", by name.</summary>
+        public void ApplyExternalMute(string targetName, bool muted)
+        {
+            var target = _audioTargets.FirstOrDefault(t => !t.IsInputDevice && !t.IsOutputDevice &&
+                string.Equals(t.Name?.Trim(), targetName, StringComparison.OrdinalIgnoreCase));
+            if (target != null) ApplyExternalMute(target, muted);
         }
 
         /// <summary>
@@ -470,20 +486,20 @@ namespace DeejNG.Dialogs
         {
             if (_suppressEvents) return;
 
-            _isMuted = true;
+            _muteState.SetAll(true);
             UpdateMuteButtonVisual();
             _externalMuteGuard.RecordLocalChange(DateTime.UtcNow);
-            VolumeOrMuteChanged?.Invoke(_audioTargets, CurrentVolume, _isMuted);
+            VolumeOrMuteChanged?.Invoke(_audioTargets, CurrentVolume, IsMuted);
         }
 
         private void MuteButton_Unchecked(object sender, RoutedEventArgs e)
         {
             if (_suppressEvents) return;
 
-            _isMuted = false;
+            _muteState.SetAll(false);
             UpdateMuteButtonVisual();
             _externalMuteGuard.RecordLocalChange(DateTime.UtcNow);
-            VolumeOrMuteChanged?.Invoke(_audioTargets, CurrentVolume, _isMuted);
+            VolumeOrMuteChanged?.Invoke(_audioTargets, CurrentVolume, IsMuted);
         }
 
         private void RecalculateSegmentRects(SKImageInfo info, int segmentCount)
@@ -606,14 +622,30 @@ namespace DeejNG.Dialogs
             MuteButton.IsEnabled = _audioTargets.Count > 0;
         }
 
+        private void RefreshMuteButton()
+        {
+            if (MuteButton == null) return;
+
+            _suppressEvents = true;        // Prevent MuteButton.Checked/Unchecked events during update
+            MuteButton.IsChecked = IsMuted;
+            _suppressEvents = false;
+            UpdateMuteButtonVisual();
+        }
+
         private void UpdateMuteButtonVisual()
         {
-            if (MuteButton != null)
-            {
-                MuteButton.Content = _isMuted ? "Unmute" : "Mute";
-                MuteButton.Background = _isMuted ? _muteOnBrush : _muteOffBrush;
-                MuteButton.Foreground = Brushes.White;
-            }
+            if (MuteButton == null) return;
+
+            bool muted = IsMuted;
+            int mutedCount = _muteState.MutedCount(_audioTargets);
+            bool partial = !muted && mutedCount > 0;
+
+            MuteButton.Content = partial ? $"{mutedCount} muted" : muted ? "Unmute" : "Mute";
+            MuteButton.Background = partial ? _mutePartialBrush : muted ? _muteOnBrush : _muteOffBrush;
+            MuteButton.Foreground = partial ? Brushes.Black : Brushes.White;
+            MuteButton.ToolTip = partial
+                ? "Muted: " + string.Join(", ", _audioTargets.Where(_muteState.IsTargetMuted).Select(t => FormatDisplayName(t.Name)))
+                : null;
         }
 
         private void UpdateTargetsDisplay()
@@ -648,6 +680,8 @@ namespace DeejNG.Dialogs
             // This allows the XAML DynamicResource binding to work
             TargetTextBox.ClearValue(TextBlock.ForegroundProperty);
 
+            _muteState.Retain(_audioTargets);
+            RefreshMuteButton();
             UpdateMuteButtonEnabled();
         }
 
