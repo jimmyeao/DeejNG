@@ -1,5 +1,6 @@
 ﻿using DeejNG.Models;
 using DeejNG.Classes;
+using DeejNG.Services;
 using System.Diagnostics;
 using System.Windows;
 using System.Windows.Controls;
@@ -83,6 +84,7 @@ namespace DeejNG.Dialogs
         private int _cachedWidth = 0;
         // was 1000ms
         private bool _isMuted = false;
+        private readonly ExternalMuteGuard _externalMuteGuard = new();
 
         private int _lastCanvasHeight = 0;
         private int _lastCanvasWidth = 0;
@@ -261,8 +263,19 @@ namespace DeejNG.Dialogs
             // external audio session notifications (which would create a feedback loop)
             if (applyToAudio)
             {
+                _externalMuteGuard.RecordLocalChange(DateTime.UtcNow);
                 VolumeOrMuteChanged?.Invoke(_audioTargets, CurrentVolume, _isMuted);
             }
+        }
+
+        /// <summary>
+        /// Applies a mute state reported by a Windows audio session notification, unless it
+        /// contradicts a local mute change made moments ago (a late report of the old state).
+        /// </summary>
+        public void ApplyExternalMute(bool muted)
+        {
+            if (!_externalMuteGuard.ShouldAccept(muted, _isMuted, DateTime.UtcNow)) return;
+            SetMuted(muted, applyToAudio: false);
         }
 
         /// <summary>
@@ -459,6 +472,7 @@ namespace DeejNG.Dialogs
 
             _isMuted = true;
             UpdateMuteButtonVisual();
+            _externalMuteGuard.RecordLocalChange(DateTime.UtcNow);
             VolumeOrMuteChanged?.Invoke(_audioTargets, CurrentVolume, _isMuted);
         }
 
@@ -468,6 +482,7 @@ namespace DeejNG.Dialogs
 
             _isMuted = false;
             UpdateMuteButtonVisual();
+            _externalMuteGuard.RecordLocalChange(DateTime.UtcNow);
             VolumeOrMuteChanged?.Invoke(_audioTargets, CurrentVolume, _isMuted);
         }
 
