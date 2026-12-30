@@ -180,6 +180,10 @@ namespace DeejNG
         private bool _playPauseState = false;
 
         private Dictionary<string, IAudioSessionEventsHandler> _registeredHandlers = new();
+        private readonly Dictionary<string, AudioSessionControl> _registeredHandlerSessions = new();
+
+        // Newest serial slider frame not yet applied; see SliderFrameCoalescer.
+        private readonly SliderFrameCoalescer _sliderFrames = new();
 
         private int _sessionCacheHitCount = 0;
 
@@ -502,12 +506,8 @@ namespace DeejNG
         {
             try
             {
-                // Clean up the handler registration
-                if (_registeredHandlers.TryGetValue(targetName, out var handler))
-                {
-                    _registeredHandlers.Remove(targetName);
-
-                }
+                // The session is gone, so only drop our references
+                RemoveSessionHandler(targetName, unregister: false);
             }
             catch (Exception ex)
             {
@@ -720,8 +720,7 @@ namespace DeejNG
             {
                 try
                 {
-                    _registeredHandlers.Remove(target);
-
+                    RemoveSessionHandler(target, unregister: true);
                 }
                 catch (Exception ex)
                 {
@@ -1030,28 +1029,14 @@ namespace DeejNG
         {
             try
             {
-                var handlersToRemove = new List<string>();
-
-                foreach (var kvp in _registeredHandlers)
-                {
-                    try
-                    {
-                        var currentTargets = GetCurrentTargets();
-                        if (!currentTargets.Contains(kvp.Key))
-                        {
-                            handlersToRemove.Add(kvp.Key);
-                        }
-                    }
-                    catch
-                    {
-                        handlersToRemove.Add(kvp.Key);
-                    }
-                }
+                // Compare against every target, as SyncMuteStates registers them, not just each
+                // channel's first one: unregistering a secondary app's handler stops its mute sync.
+                var mapped = SessionHandlerCleanup.MappedApplications(_channelControls.Select(c => c.AudioTargets));
+                var handlersToRemove = SessionHandlerCleanup.SelectStale(_registeredHandlers.Keys, mapped);
 
                 foreach (var target in handlersToRemove)
                 {
-                    _registeredHandlers.Remove(target);
-
+                    RemoveSessionHandler(target, unregister: true);
                 }
             }
             catch (Exception ex)
@@ -1475,12 +1460,8 @@ namespace DeejNG
 
                 control.SessionDisconnected += (sender, target) =>
                 {
-
-                    if (_registeredHandlers.TryGetValue(target, out var handler))
-                    {
-                        _registeredHandlers.Remove(target);
-
-                    }
+                    // The session is gone, so only drop our references
+                    RemoveSessionHandler(target, unregister: false);
                 };
 
                 _channelControls.Add(control);
@@ -1668,9 +1649,15 @@ namespace DeejNG
                 var mapping = settings.ButtonMappings.FirstOrDefault(m => m.ButtonIndex == buttonIndex);
                 if (mapping == null) return;
 
+                // Slider frames are coalesced, so take the one that arrived before this change and
+                // apply it first; otherwise a hold layer could miss movement made while it was held.
+                var sliderFrameBefore = _sliderFrames.TakeBeforeButton();
+
                 // Single dispatcher call handles all UI updates and action execution
                 Dispatcher.BeginInvoke(() =>
                 {
+                    if (sliderFrameBefore != null) ApplySliderFrame(sliderFrameBefore);
+
                     EnsureButtonHandlers();
 
                     // Non-latched indicators mirror the physical button state
@@ -1763,155 +1750,170 @@ namespace DeejNG
                     return;
                 }
 
-                string[] parts = data.Split('|');
-                if (parts.Length == 0) return;
+                string[] frame = data.Split('|');
+                if (frame.Length == 0) return;
 
-                // REVERT: Use normal priority for responsive UI
+                // Keep only the newest frame and queue at most one UI update. Each frame holds every
+                // slider's absolute position, so skipping older ones loses nothing. Queueing every
+                // frame (about 80 a second) builds an ever-growing backlog when volume calls are
+                // slow, and the sliders then lag or keep moving long after the hardware stopped.
+                // Button changes take the pending frame themselves (HandleButtonPress), so hold
+                // layers still see slider movement in the order it happened.
+                var token = _sliderFrames.Offer(frame);
+                if (token == null) return;
+
                 Dispatcher.BeginInvoke(new Action(() =>
                 {
-                    try
+                    var parts = _sliderFrames.TakeForUpdate(token.Value);
+                    if (parts != null) ApplySliderFrame(parts);
+                }));
+            }
+            catch (Exception ex)
+            {
+            }
+        }
+
+        /// <summary>Applies one serial slider frame. Must be called on the UI thread.</summary>
+        private void ApplySliderFrame(string[] parts)
+        {
+            try
+            {
+                if (SliderLayoutReconciler.IsRebuildWarranted(_channelControls.Count, parts.Length))
+                {
+                    // One disagreeing count is far more likely a damaged frame than a
+                    // hardware change; wait for the device to repeat the count and hold it.
+                    if (!_sliderCountStabilizer.Accepts(parts.Length, DateTime.Now))
                     {
-                        if (SliderLayoutReconciler.IsRebuildWarranted(_channelControls.Count, parts.Length))
+                        return;
+                    }
+
+                    var previousTargets = _channelControls.Select(c => c.AudioTargets).ToList();
+                    _expectedSliderCount = parts.Length;
+                    GenerateSliders(parts.Length);
+                    AutoSizeToChannels();
+
+                    // GenerateSliders refills from the profile, so carry the mappings
+                    // already in use across the change instead.
+                    var restoredTargets = _channelControls.Select(c => c.AudioTargets).ToList();
+                    var mergedTargets = SliderLayoutReconciler.ApplyPreviousMappings(
+                        restoredTargets, previousTargets, _channelControls.Count);
+                    for (int i = 0; i < _channelControls.Count; i++)
+                    {
+                        _channelControls[i].AudioTargets = mergedTargets[i];
+                    }
+
+                    // GenerateSliders clears both and nothing else restores them; without
+                    // this, saving and volume application stay off for the session.
+                    _allowVolumeApplication = true;
+                    _isInitializing = false;
+
+                    SyncMuteStates();
+
+                    if (!_timerCoordinator.IsMetersRunning)
+                    {
+                        _timerCoordinator.StartMeters();
+                    }
+
+                    // Deliberately does not save: persisting a hardware-detected count let one
+                    // truncated payload destroy the mappings. The next ordinary save persists.
+                    return;
+                }
+
+                // A frame that agrees with the layout contradicts any pending change.
+                _sliderCountStabilizer.Reset(_channelControls.Count);
+
+                // Process slider data
+                int maxIndex = Math.Min(parts.Length, _channelControls.Count);
+
+                for (int i = 0; i < maxIndex; i++)
+                {
+                    if (!float.TryParse(parts[i].Trim(), out float rawValue)) continue;
+
+                    var ctrl = _channelControls[i];
+                    var targets = ctrl.AudioTargets;
+
+                    // Check for inline mute trigger (9999)
+                    if (rawValue >= INLINE_MUTE_TRIGGER - 0.5f && rawValue <= INLINE_MUTE_TRIGGER + 0.5f)
+                    {
+                        // Mute this channel via inline mute
+                        if (!_inlineMutedChannels.Contains(i))
                         {
-                            // One disagreeing count is far more likely a damaged frame than a
-                            // hardware change; wait for the device to repeat the count and hold it.
-                            if (!_sliderCountStabilizer.Accepts(parts.Length, DateTime.Now))
-                            {
-                                return;
-                            }
+                            _inlineMutedChannels.Add(i);
+                            ctrl.SetMuted(true, applyToAudio: true);
+                            UpdateMuteButtonIndicators(); // Update button indicators
 
-                            var previousTargets = _channelControls.Select(c => c.AudioTargets).ToList();
-                            _expectedSliderCount = parts.Length;
-                            GenerateSliders(parts.Length);
-                            AutoSizeToChannels();
-
-                            // GenerateSliders refills from the profile, so carry the mappings
-                            // already in use across the change instead.
-                            var restoredTargets = _channelControls.Select(c => c.AudioTargets).ToList();
-                            var mergedTargets = SliderLayoutReconciler.ApplyPreviousMappings(
-                                restoredTargets, previousTargets, _channelControls.Count);
-                            for (int i = 0; i < _channelControls.Count; i++)
-                            {
-                                _channelControls[i].AudioTargets = mergedTargets[i];
-                            }
-
-                            // GenerateSliders clears both and nothing else restores them; without
-                            // this, saving and volume application stay off for the session.
-                            _allowVolumeApplication = true;
-                            _isInitializing = false;
-
-                            SyncMuteStates();
-
-                            if (!_timerCoordinator.IsMetersRunning)
-                            {
-                                _timerCoordinator.StartMeters();
-                            }
-
-                            // Deliberately does not save: persisting a hardware-detected count let one
-                            // truncated payload destroy the mappings. The next ordinary save persists.
-                            return;
                         }
-
-                        // A frame that agrees with the layout contradicts any pending change.
-                        _sliderCountStabilizer.Reset(_channelControls.Count);
-
-                        // Process slider data
-                        int maxIndex = Math.Min(parts.Length, _channelControls.Count);
-
-                        for (int i = 0; i < maxIndex; i++)
+                        // Don't update slider position when muted
+                        continue;
+                    }
+                    else
+                    {
+                        // Normal value range - unmute if it was inline-muted
+                        if (_inlineMutedChannels.Contains(i))
                         {
-                            if (!float.TryParse(parts[i].Trim(), out float rawValue)) continue;
+                            _inlineMutedChannels.Remove(i);
+                            ctrl.SetMuted(false, applyToAudio: true);
+                            UpdateMuteButtonIndicators(); // Update button indicators
 
-                            var ctrl = _channelControls[i];
-                            var targets = ctrl.AudioTargets;
-
-                            // Check for inline mute trigger (9999)
-                            if (rawValue >= INLINE_MUTE_TRIGGER - 0.5f && rawValue <= INLINE_MUTE_TRIGGER + 0.5f)
-                            {
-                                // Mute this channel via inline mute
-                                if (!_inlineMutedChannels.Contains(i))
-                                {
-                                    _inlineMutedChannels.Add(i);
-                                    ctrl.SetMuted(true, applyToAudio: true);
-                                    UpdateMuteButtonIndicators(); // Update button indicators
-
-                                }
-                                // Don't update slider position when muted
-                                continue;
-                            }
-                            else
-                            {
-                                // Normal value range - unmute if it was inline-muted
-                                if (_inlineMutedChannels.Contains(i))
-                                {
-                                    _inlineMutedChannels.Remove(i);
-                                    ctrl.SetMuted(false, applyToAudio: true);
-                                    UpdateMuteButtonIndicators(); // Update button indicators
-
-                                }
-                            }
-
-                            // Process normal slider value
-                            float level = rawValue;
-                            if (level <= 10) level = 0;
-                            if (level >= 1013) level = 1023;
-
-                            level = Math.Clamp(level / 1023f, 0f, 1f);
-                            if (InvertSliderCheckBox.IsChecked ?? false)
-                                level = 1f - level;
-
-                            if (_useExponentialVolume)
-                                level = (MathF.Pow(_exponentialVolumeFactor, level) / (_exponentialVolumeFactor - 1)) - (1 / (_exponentialVolumeFactor - 1));
-
-                            // Hold layers: a held button may redirect this slider to other targets.
-                            // After any routing switch the value is ignored until the slider actually moves.
-                            if (_buttonGestures != null && _allowVolumeApplication)
-                            {
-                                if (!_buttonGestures.RouteSliderValue(i, level, out var layerTargets))
-                                    continue;
-
-                                if (layerTargets != null)
-                                {
-                                    // The layer has no mute of its own: leave each destination's mute state alone
-                                    ApplyVolumeToTargets(ctrl, layerTargets, level, isMuted: null);
-                                    continue;
-                                }
-                            }
-
-                            if (targets.Count == 0) continue;
-
-                            float currentVolume = ctrl.CurrentVolume;
-                            if (Math.Abs(currentVolume - level) < 0.01f) continue;
-
-                            // Keep UI responsive
-                            ctrl.SmoothAndSetVolume(level, suppressEvent: !_allowVolumeApplication, disableSmoothing: _disableSmoothing);
-
-                            if (_allowVolumeApplication)
-                            {
-                                ApplyVolumeToTargets(ctrl, targets, level);
-                                ShowVolumeOverlay(); // Let the overlay handle its own focus prevention
-                            }
-                        }
-
-                        // Enable volume application after first successful data processing
-                        if (!_allowVolumeApplication)
-                        {
-                            _allowVolumeApplication = true;
-                            _isInitializing = false;
-
-
-                            SyncMuteStates();
-
-                            if (!_timerCoordinator.IsMetersRunning)
-                            {
-                                _timerCoordinator.StartMeters();
-                            }
                         }
                     }
-                    catch (Exception ex)
+
+                    // Process normal slider value
+                    float level = rawValue;
+                    if (level <= 10) level = 0;
+                    if (level >= 1013) level = 1023;
+
+                    level = Math.Clamp(level / 1023f, 0f, 1f);
+                    if (InvertSliderCheckBox.IsChecked ?? false)
+                        level = 1f - level;
+
+                    if (_useExponentialVolume)
+                        level = (MathF.Pow(_exponentialVolumeFactor, level) / (_exponentialVolumeFactor - 1)) - (1 / (_exponentialVolumeFactor - 1));
+
+                    // Hold layers: a held button may redirect this slider to other targets.
+                    // After any routing switch the value is ignored until the slider actually moves.
+                    if (_buttonGestures != null && _allowVolumeApplication)
                     {
+                        if (!_buttonGestures.RouteSliderValue(i, level, out var layerTargets))
+                            continue;
+
+                        if (layerTargets != null)
+                        {
+                            // The layer has no mute of its own: leave each destination's mute state alone
+                            ApplyVolumeToTargets(ctrl, layerTargets, level, isMuted: null);
+                            continue;
+                        }
                     }
-                })); // REVERT: No DispatcherPriority specified = Normal priority
+
+                    if (targets.Count == 0) continue;
+
+                    float currentVolume = ctrl.CurrentVolume;
+                    if (Math.Abs(currentVolume - level) < 0.01f) continue;
+
+                    // Keep UI responsive
+                    ctrl.SmoothAndSetVolume(level, suppressEvent: !_allowVolumeApplication, disableSmoothing: _disableSmoothing);
+
+                    if (_allowVolumeApplication)
+                    {
+                        ApplyVolumeToTargets(ctrl, targets, level);
+                        ShowVolumeOverlay(); // Let the overlay handle its own focus prevention
+                    }
+                }
+
+                // Enable volume application after first successful data processing
+                if (!_allowVolumeApplication)
+                {
+                    _allowVolumeApplication = true;
+                    _isInitializing = false;
+
+
+                    SyncMuteStates();
+
+                    if (!_timerCoordinator.IsMetersRunning)
+                    {
+                        _timerCoordinator.StartMeters();
+                    }
+                }
             }
             catch (Exception ex)
             {
@@ -3832,6 +3834,29 @@ namespace DeejNG
             _timerCoordinator.StartSessionCache();
         }
 
+        /// <summary>
+        /// Forgets a target's session event handler. With unregister, also stops Windows from
+        /// notifying it; skip that when the session is already gone (calling it from inside a
+        /// session callback can deadlock).
+        /// </summary>
+        private void RemoveSessionHandler(string target, bool unregister)
+        {
+            _registeredHandlers.Remove(target, out var handler);
+            if (!_registeredHandlerSessions.Remove(target, out var session) || !unregister || handler == null)
+            {
+                return;
+            }
+
+            try
+            {
+                session.UnRegisterEventClient(handler);
+            }
+            catch (Exception)
+            {
+                // The session may have expired in the meantime; nothing left to unregister
+            }
+        }
+
         private void SyncMuteStates()
         {
             if (!_allowVolumeApplication)
@@ -3845,21 +3870,12 @@ namespace DeejNG
                 var audioDevice = _deviceEnumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
                 var sessions = audioDevice.AudioSessionManager.Sessions;
 
-                // Clean up existing handlers
-                var handlersToRemove = new List<string>(_registeredHandlers.Keys);
-                foreach (var target in handlersToRemove)
+                // Clean up existing handlers. They must be unregistered from Windows too, or every
+                // volume change keeps notifying all of the old ones.
+                foreach (var target in _registeredHandlers.Keys.ToList())
                 {
-                    try
-                    {
-                        _registeredHandlers.Remove(target);
-
-                    }
-                    catch (Exception ex)
-                    {
-
-                    }
+                    RemoveSessionHandler(target, unregister: true);
                 }
-                _registeredHandlers.Clear();
 
                 var allMappedApps = GetAllMappedApplications();
                 var processDict = new Dictionary<int, string>();
@@ -3894,17 +3910,8 @@ namespace DeejNG
                 }
 
                 // Get all unique targets and register handlers
-                var allTargets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                foreach (var ctrl in _channelControls)
-                {
-                    foreach (var target in ctrl.AudioTargets)
-                    {
-                        if (!target.IsInputDevice && !string.IsNullOrWhiteSpace(target.Name))
-                        {
-                            allTargets.Add(target.Name.ToLowerInvariant());
-                        }
-                    }
-                }
+                // Same set CleanupEventHandlers keeps, so cleanup never drops a handler registered here
+                var allTargets = SessionHandlerCleanup.MappedApplications(_channelControls.Select(c => c.AudioTargets));
 
                 // Register handlers for each unique target
                 foreach (var targetName in allTargets)
@@ -3918,6 +3925,7 @@ namespace DeejNG
                             var handler = new DecoupledAudioSessionEventsHandler(this, targetName);
                             matchedSession.RegisterEventClient(handler);
                             _registeredHandlers[targetName] = handler;
+                            _registeredHandlerSessions[targetName] = matchedSession;
 
                         }
                         catch (Exception ex)
@@ -4556,43 +4564,47 @@ namespace DeejNG
             public void OnIconPathChanged(string iconPath)
             { }
 
+            // These run on a Windows Audio notification thread. Queue the work instead of waiting
+            // for the UI thread: a blocked callback holds up Audiosrv's notification delivery while
+            // the UI thread itself may be waiting on a volume call into Audiosrv. Send priority keeps
+            // the order Dispatcher.Invoke had: a report runs ahead of queued slider and button work,
+            // so it can't land after (and undo) a mute that was queued behind it.
             public void OnSessionDisconnected(AudioSessionDisconnectReason disconnectReason)
             {
-                System.Windows.Application.Current.Dispatcher.Invoke(() =>
+                System.Windows.Application.Current?.Dispatcher.InvokeAsync(() =>
                 {
-
                     _mainWindow.HandleSessionDisconnected(_targetName);
-                });
+                }, DispatcherPriority.Send);
             }
 
             public void OnSimpleVolumeChanged(float volume, bool mute)
             {
-                System.Windows.Application.Current.Dispatcher.Invoke(() =>
+                System.Windows.Application.Current?.Dispatcher.InvokeAsync(() =>
                 {
                     var control = _mainWindow.FindControlForTarget(_targetName);
-                    control?.SetMuted(mute, applyToAudio: false);
-                });
+                    control?.ApplyExternalMute(mute);
+                }, DispatcherPriority.Send);
             }
 
             public void OnStateChanged(AudioSessionState state)
             {
                 if (state == AudioSessionState.AudioSessionStateExpired)
                 {
-                    System.Windows.Application.Current.Dispatcher.Invoke(() =>
+                    System.Windows.Application.Current?.Dispatcher.InvokeAsync(() =>
                     {
                         var control = _mainWindow.FindControlForTarget(_targetName);
                         control?.HandleSessionExpired();
-                    });
+                    }, DispatcherPriority.Send);
                 }
             }
 
             public void OnVolumeChanged(float volume, bool mute)
             {
-                System.Windows.Application.Current.Dispatcher.Invoke(() =>
+                System.Windows.Application.Current?.Dispatcher.InvokeAsync(() =>
                 {
                     var control = _mainWindow.FindControlForTarget(_targetName);
-                    control?.SetMuted(mute, applyToAudio: false);
-                });
+                    control?.ApplyExternalMute(mute);
+                }, DispatcherPriority.Send);
             }
 
             #endregion Public Methods
