@@ -209,6 +209,7 @@
             <ToggleButton x:Name="MuteButton"
                           Content="M"
                           Width="60"
+                          Padding="2,4"
                           Margin="0,8,0,0"
                           HorizontalAlignment="Center"
                           Checked="MuteButton_Checked"
