@@ -36,6 +36,8 @@ namespace DeejNG.Core.Interfaces
 
         void Initialize();
 
+        void Reset();
+
         void ShowOverlay(List<float> volumes, List<string> labels);
         void UpdatePosition(double x, double y);
         void UpdateSettings(AppSettings settings);
